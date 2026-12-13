@@ -1,0 +1,5 @@
+phone,name,order_id,store,status,message_sid,attempts,last_error,updated_at
+0491 570 006,Sam,100001,Bondi Junction,,,,,
++61 491 570 156,Alex,100002,Chatswood,,,,,
+0491 570 157,Jordan,100003,Parramatta,,,,,
+0491 570 158,Taylor,100004,Newtown,,,,,

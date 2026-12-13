@@ -4,4 +4,5 @@ journal/
 # Recipient lists contain customer phone numbers; keep them out of git.
 *.csv
 *.csv.tmp
-!recipients-template.csv
+!recipients-bulk-template.csv
+!recipients-unique-template.csv
