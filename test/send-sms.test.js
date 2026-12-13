@@ -1,21 +1,26 @@
 import { test, beforeEach, afterEach } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   STATUS,
+  CsvWriter,
   RateLimiter,
-  SheetWriter,
   classifyResponse,
   columnLetter,
   loadConfig,
   normalizePhone,
+  parseCsv,
   parseRetryAfter,
+  readCsv,
   renderTemplate,
   resolveColumns,
   sendOne,
+  toCsv,
 } from '../send-sms.js';
 
 const cfg = loadConfig({
-  SPREADSHEET_ID: 'sheet123',
   TWILIO_ACCOUNT_SID: 'AC123',
   TWILIO_AUTH_TOKEN: 'secret',
   TWILIO_MESSAGING_SERVICE_SID: 'MG123',
@@ -182,23 +187,62 @@ test('resolveColumns validates managed column layout', () => {
   assert.throws(() => resolveColumns(['name']), /phone/);
 });
 
-test('SheetWriter merges consecutive rows into ranges', async () => {
-  const requests = [];
-  const sheets = { spreadsheets: { values: { batchUpdate: async (req) => requests.push(req) } } };
-  const writer = new SheetWriter(sheets, { ...cfg, sheetName: "Bob's Sheet" }, 2);
-  for (const row of [5, 3, 4, 10]) writer.set(row, [`S${row}`, '', 1, '', 't']);
-  await writer.flush();
-  const data = requests[0].requestBody.data;
-  assert.deepEqual(data.map((d) => d.range), ["'Bob''s Sheet'!C3:G5", "'Bob''s Sheet'!C10:G10"]);
-  assert.deepEqual(data[0].values.map((v) => v[0]), ['S3', 'S4', 'S5']);
-  assert.equal(writer.pending.size, 0);
+const tmpCsv = (text) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sms-csv-'));
+  const file = path.join(dir, 'list.csv');
+  fs.writeFileSync(file, text);
+  return file;
+};
+
+test('parseCsv handles quotes, embedded commas/newlines, CRLF and BOM', () => {
+  const text = '\ufeffphone,message\r\n0491 570 006,"Hi, ""Sam""\nline 2"\r\n+61491570156,plain\r\n';
+  assert.deepEqual(parseCsv(text), [
+    ['phone', 'message'],
+    ['0491 570 006', 'Hi, "Sam"\nline 2'],
+    ['+61491570156', 'plain'],
+  ]);
+  assert.deepEqual(parseCsv('a,b\n1,'), [['a', 'b'], ['1', '']]);
+  assert.throws(() => parseCsv('a\n"open'), /unterminated/);
 });
 
-test('SheetWriter keeps updates when write fails', async () => {
-  const err = Object.assign(new Error('bad request'), { response: { status: 400 } });
-  const sheets = { spreadsheets: { values: { batchUpdate: async () => { throw err; } } } };
-  const writer = new SheetWriter(sheets, cfg, 2);
+test('toCsv round-trips through parseCsv', () => {
+  const records = [['phone', 'message'], ['+61491570006', 'He said "hi", then\nleft'], ['x', '']];
+  assert.deepEqual(parseCsv(toCsv(records)), records);
+});
+
+test('repo CSV template is valid for the script', () => {
+  const csv = readCsv(new URL('../recipients-template.csv', import.meta.url).pathname);
+  const cols = resolveColumns(csv.header);
+  assert.equal(cols.addManagedHeaders, false);
+  assert.ok(csv.rows.length > 0);
+  for (const r of csv.rows) assert.ok(normalizePhone(r[cols.phone], '61'), `bad phone ${r[cols.phone]}`);
+});
+
+test('CsvWriter updates rows in place and preserves other columns', async () => {
+  const file = tmpCsv('Phone,Message\r\n0491 570 006,"Hi, Sam"\r\n0491 570 156,Yo\r\n');
+  const csv = readCsv(file);
+  const cols = resolveColumns(csv.header);
+  assert.ok(cols.addManagedHeaders);
+  csv.rawHeader.push('status', 'message_sid', 'attempts', 'last_error', 'updated_at');
+  const writer = new CsvWriter(file, csv, cols.status);
+  writer.set(3, ['SENT', 'SM1', 1, '', 't']);
+  assert.equal(writer.pending.size, 1);
+  await writer.flush();
+  assert.equal(writer.pending.size, 0);
+  assert.equal(
+    fs.readFileSync(file, 'utf8'),
+    'Phone,Message,status,message_sid,attempts,last_error,updated_at\r\n' +
+      '0491 570 006,"Hi, Sam"\r\n' +
+      '0491 570 156,Yo,SENT,SM1,1,,t\r\n',
+  );
+  assert.ok(!fs.existsSync(`${file}.tmp`));
+});
+
+test('CsvWriter keeps updates when write fails', async () => {
+  const file = tmpCsv('phone\n0491 570 006\n');
+  const csv = readCsv(file);
+  const writer = new CsvWriter(path.join(file, 'missing-dir', 'x.csv'), csv, 1);
   writer.set(2, ['SENT', 'SM1', 1, '', 't']);
-  await assert.rejects(writer.flush(), /bad request/);
+  await assert.rejects(writer.flush(), /ENOENT|ENOTDIR/);
   assert.equal(writer.pending.size, 1);
 });
