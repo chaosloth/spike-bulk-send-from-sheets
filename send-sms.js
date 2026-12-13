@@ -1,24 +1,25 @@
 #!/usr/bin/env node
-// Bulk SMS sender: reads recipients from a Google Sheet, sends through the Twilio
+// Bulk SMS sender: reads recipients from a CSV file, sends through the Twilio
 // Messages API at a controlled rate, retries 429s with backoff, and writes a
-// per-row status back to the sheet so any run can be safely resumed.
+// per-row status back into the CSV so any run can be safely resumed.
 //
 // Usage:
-//   node send-sms.js --dry-run            # validate sheet + config, send nothing
+//   node send-sms.js --dry-run            # validate CSV + config, send nothing
+//   node send-sms.js --file list.csv      # use a different CSV (default: CSV_FILE or ./recipients.csv)
 //   node send-sms.js --limit 20           # send to the first 20 eligible rows
 //   node send-sms.js                      # send to every eligible row
 //   node send-sms.js --retry-failed       # also resend rows marked FAILED
 //   node send-sms.js --retry-uncertain    # also resend rows marked UNCERTAIN
 //
-// See README.md for sheet layout and configuration.
+// See README.md for CSV layout and configuration.
+// Requires Node 22+ and has no npm dependencies.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { google } from 'googleapis';
 
 // Columns the script owns. They must sit next to each other, in this order.
-// If the sheet has no `status` header they are appended to the header row.
+// If the CSV has no `status` header they are appended to the header row.
 export const MANAGED_COLUMNS = ['status', 'message_sid', 'attempts', 'last_error', 'updated_at'];
 
 export const STATUS = {
@@ -42,7 +43,7 @@ const SAFE_NETWORK_ERRORS = new Set([
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-export function loadConfig(env = process.env, { dryRun = false } = {}) {
+export function loadConfig(env = process.env, { dryRun = false, file } = {}) {
   const need = (key) => {
     const value = env[key];
     if (!value) throw new Error(`Missing required environment variable ${key}`);
@@ -51,8 +52,7 @@ export function loadConfig(env = process.env, { dryRun = false } = {}) {
   const num = (key, fallback) => (env[key] ? Number(env[key]) : fallback);
 
   const cfg = {
-    spreadsheetId: need('SPREADSHEET_ID'),
-    sheetName: env.SHEET_NAME || 'Sheet1',
+    csvFile: file || env.CSV_FILE || './recipients.csv',
     messageTemplate: env.MESSAGE_TEMPLATE || '',
     defaultCountryCode: (env.DEFAULT_COUNTRY_CODE || '').replace(/^\+/, ''),
     maxMps: num('MAX_MPS', 10_000),
@@ -62,9 +62,8 @@ export function loadConfig(env = process.env, { dryRun = false } = {}) {
     baseBackoffMs: num('BASE_BACKOFF_MS', 500),
     maxBackoffMs: num('MAX_BACKOFF_MS', 30_000),
     requestTimeoutMs: num('REQUEST_TIMEOUT_MS', 30_000),
-    flushIntervalMs: num('FLUSH_INTERVAL_MS', 3_000),
+    flushIntervalMs: num('FLUSH_INTERVAL_MS', 10_000),
     maxConsecutiveFailures: num('MAX_CONSECUTIVE_FAILURES', 50),
-    readChunkRows: num('READ_CHUNK_ROWS', 50_000),
     statusCallback: env.STATUS_CALLBACK_URL || '',
     validityPeriod: env.VALIDITY_PERIOD_SECONDS || '',
     journalDir: env.JOURNAL_DIR || './journal',
@@ -126,8 +125,6 @@ export function columnLetter(index) {
   }
   return letters;
 }
-
-const quoteSheet = (name) => `'${name.replace(/'/g, "''")}'`;
 
 export function renderTemplate(template, header, row) {
   return template.replace(/\{\{\s*([\w ]+?)\s*\}\}/g, (_, key) => {
@@ -277,7 +274,7 @@ export async function sendOne(job, ctx) {
 
 // ---------------------------------------------------------------------------
 // Journal: local append-only log so nothing is lost if the process dies
-// before buffered statuses reach the sheet.
+// before buffered statuses reach the CSV.
 // ---------------------------------------------------------------------------
 
 export class Journal {
@@ -313,61 +310,69 @@ export class Journal {
 }
 
 // ---------------------------------------------------------------------------
-// Google Sheets
+// CSV
 // ---------------------------------------------------------------------------
 
-async function withGoogleRetry(fn, cfg, attempts = 8) {
-  for (let i = 1; ; i++) {
-    try {
-      return await fn();
-    } catch (err) {
-      const status = err.response?.status ?? err.status;
-      const retryable = !status || status === 429 || status >= 500;
-      if (!retryable || i >= attempts) throw err;
-      await sleep(backoffMs(i + 2, cfg));
-    }
+// RFC 4180 parser: quoted fields, "" escapes, commas and newlines inside quotes,
+// CRLF or LF line endings, optional UTF-8 BOM. Returns an array of string arrays.
+export function parseCsv(text) {
+  const records = [];
+  let record = [];
+  let field = '';
+  let inQuotes = false;
+  let i = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (; i < text.length; i++) {
+    const c = text[i];
+    if (inQuotes) {
+      if (c !== '"') field += c;
+      else if (text[i + 1] === '"') {
+        field += '"';
+        i++;
+      } else inQuotes = false;
+    } else if (c === '"') inQuotes = true;
+    else if (c === ',') {
+      record.push(field);
+      field = '';
+    } else if (c === '\n' || c === '\r') {
+      if (c === '\r' && text[i + 1] === '\n') i++;
+      record.push(field);
+      records.push(record);
+      record = [];
+      field = '';
+    } else field += c;
   }
+  if (inQuotes) throw new Error('CSV has an unterminated quoted field');
+  if (field !== '' || record.length) {
+    record.push(field);
+    records.push(record);
+  }
+  return records;
 }
 
-async function readSheet(sheets, cfg) {
-  const meta = await withGoogleRetry(
-    () => sheets.spreadsheets.get({ spreadsheetId: cfg.spreadsheetId, fields: 'sheets.properties' }),
-    cfg,
-  );
-  const sheet = meta.data.sheets.find((s) => s.properties.title === cfg.sheetName);
-  if (!sheet) throw new Error(`Sheet tab "${cfg.sheetName}" not found`);
-  const rowCount = sheet.properties.gridProperties.rowCount;
-  const q = quoteSheet(cfg.sheetName);
+const escapeCsv = (value) => {
+  const s = String(value ?? '');
+  return /[",\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+};
 
-  const headerRes = await withGoogleRetry(
-    () => sheets.spreadsheets.values.get({ spreadsheetId: cfg.spreadsheetId, range: `${q}!1:1` }),
-    cfg,
-  );
-  const header = (headerRes.data.values?.[0] ?? []).map((h) => String(h).trim().toLowerCase());
-  if (!header.length) throw new Error('Header row (row 1) is empty');
+export const toCsv = (records, eol = '\r\n') => records.map((r) => r.map(escapeCsv).join(',')).join(eol) + eol;
 
-  const width = Math.max(header.length, header.includes('status') ? 0 : header.length + MANAGED_COLUMNS.length);
-  const lastCol = columnLetter(width - 1);
-  const rows = [];
-  for (let start = 2; start <= rowCount; start += cfg.readChunkRows) {
-    const end = Math.min(rowCount, start + cfg.readChunkRows - 1);
-    const res = await withGoogleRetry(
-      () =>
-        sheets.spreadsheets.values.get({
-          spreadsheetId: cfg.spreadsheetId,
-          range: `${q}!A${start}:${lastCol}${end}`,
-          valueRenderOption: 'FORMATTED_VALUE',
-        }),
-      cfg,
-    );
-    const chunk = res.data.values ?? [];
-    // The API trims trailing empty rows, so pad to keep row numbers aligned.
-    for (let i = 0; i < end - start + 1; i++) rows.push(chunk[i] ?? []);
-    process.stdout.write(`\rRead ${Math.min(end - 1, rowCount - 1)} of ${rowCount - 1} rows`);
-  }
-  process.stdout.write('\n');
-  while (rows.length && rows.at(-1).every((v) => v === '' || v == null)) rows.pop();
-  return { header, rows };
+export function readCsv(file) {
+  if (!fs.existsSync(file)) throw new Error(`CSV file not found: ${file}`);
+  const text = fs.readFileSync(file, 'utf8');
+  const records = parseCsv(text);
+  const rawHeader = (records[0] ?? []).map((h) => h.trim());
+  const header = rawHeader.map((h) => h.toLowerCase());
+  if (!header.some(Boolean)) throw new Error('Header row (row 1) is empty');
+  const rows = records.slice(1);
+  while (rows.length && rows.at(-1).every((v) => v === '')) rows.pop();
+  const nl = text.indexOf('\n');
+  return {
+    rawHeader,
+    header,
+    rows,
+    bom: text.charCodeAt(0) === 0xfeff,
+    eol: nl > 0 && text[nl - 1] === '\r' ? '\r\n' : '\n',
+  };
 }
 
 export function resolveColumns(header) {
@@ -397,65 +402,45 @@ export function resolveColumns(header) {
   return { phone, message: message === -1 ? null : message, status, attempts: status + 2, addManagedHeaders };
 }
 
-// Buffers status updates and writes them in batches. Consecutive rows are
-// merged into a single range so 500k updates stay well inside Sheets quotas.
-export class SheetWriter {
-  constructor(sheets, cfg, statusCol) {
-    this.sheets = sheets;
-    this.cfg = cfg;
-    this.startCol = columnLetter(statusCol);
-    this.endCol = columnLetter(statusCol + MANAGED_COLUMNS.length - 1);
-    this.pending = new Map();
+// Holds the CSV in memory and periodically rewrites the whole file with the
+// latest statuses. Writes go to a temp file that is then renamed over the
+// original, so a crash mid-write never leaves a truncated CSV.
+export class CsvWriter {
+  constructor(file, csv, statusCol) {
+    this.file = file;
+    this.csv = csv;
+    this.statusCol = statusCol;
+    this.pending = new Set();
     this.flushing = null;
   }
 
+  // `row` is the 1-based CSV row number (the header is row 1).
   set(row, values) {
-    this.pending.set(row, values);
+    const r = this.csv.rows[row - 2];
+    while (r.length < this.statusCol) r.push('');
+    r.splice(this.statusCol, MANAGED_COLUMNS.length, ...values.map((v) => String(v ?? '')));
+    this.pending.add(row);
   }
 
-  async flush() {
+  async flush({ force = false } = {}) {
     while (this.flushing) await this.flushing;
-    if (!this.pending.size) return;
-    const entries = [...this.pending].sort((a, b) => a[0] - b[0]);
+    if (!this.pending.size && !force) return;
+    const { rawHeader, rows, bom, eol } = this.csv;
+    const text = (bom ? '\ufeff' : '') + toCsv([rawHeader, ...rows], eol);
+    const rowsInFlush = [...this.pending];
     this.pending.clear();
-    this.flushing = this.#write(entries)
+    const tmp = `${this.file}.tmp`;
+    this.flushing = fs.promises
+      .writeFile(tmp, text)
+      .then(() => fs.promises.rename(tmp, this.file))
       .catch((err) => {
-        // Put back anything not superseded by a newer update, then surface the error.
-        for (const [row, values] of entries) if (!this.pending.has(row)) this.pending.set(row, values);
+        for (const row of rowsInFlush) this.pending.add(row);
         throw err;
       })
       .finally(() => {
         this.flushing = null;
       });
     return this.flushing;
-  }
-
-  async #write(entries) {
-    const q = quoteSheet(this.cfg.sheetName);
-    const ranges = [];
-    for (const [row, values] of entries) {
-      const prev = ranges.at(-1);
-      if (prev && prev.end === row - 1) {
-        prev.end = row;
-        prev.values.push(values);
-      } else {
-        ranges.push({ start: row, end: row, values: [values] });
-      }
-    }
-    for (let i = 0; i < ranges.length; i += 1000) {
-      const data = ranges.slice(i, i + 1000).map((r) => ({
-        range: `${q}!${this.startCol}${r.start}:${this.endCol}${r.end}`,
-        values: r.values,
-      }));
-      await withGoogleRetry(
-        () =>
-          this.sheets.spreadsheets.values.batchUpdate({
-            spreadsheetId: this.cfg.spreadsheetId,
-            requestBody: { valueInputOption: 'RAW', data },
-          }),
-        this.cfg,
-      );
-    }
   }
 }
 
@@ -464,13 +449,14 @@ export class SheetWriter {
 // ---------------------------------------------------------------------------
 
 function parseArgs(argv) {
-  const args = { dryRun: false, limit: Infinity, retryFailed: false, retryUncertain: false };
+  const args = { dryRun: false, limit: Infinity, retryFailed: false, retryUncertain: false, file: undefined };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--dry-run') args.dryRun = true;
     else if (a === '--retry-failed') args.retryFailed = true;
     else if (a === '--retry-uncertain') args.retryUncertain = true;
     else if (a === '--limit') args.limit = Number(argv[++i]);
+    else if (a === '--file') args.file = argv[++i];
     else throw new Error(`Unknown argument: ${a}`);
   }
   if (!(args.limit > 0)) throw new Error('--limit must be a positive number');
@@ -486,40 +472,30 @@ async function main() {
     // No .env file; rely on the real environment.
   }
   const args = parseArgs(process.argv.slice(2));
-  const cfg = loadConfig(process.env, { dryRun: args.dryRun });
+  const cfg = loadConfig(process.env, { dryRun: args.dryRun, file: args.file });
 
-  const auth = new google.auth.GoogleAuth({ scopes: ['https://www.googleapis.com/auth/spreadsheets'] });
-  const sheets = google.sheets({ version: 'v4', auth });
-
-  const { header, rows } = await readSheet(sheets, cfg);
+  const csv = readCsv(cfg.csvFile);
+  const { header, rows } = csv;
   const cols = resolveColumns(header);
+  console.log(`Read ${rows.length} rows from ${cfg.csvFile}`);
 
   if (cols.message === null) {
-    if (!cfg.messageTemplate) throw new Error('No "message" column in the sheet and MESSAGE_TEMPLATE is not set');
+    if (!cfg.messageTemplate) throw new Error('No "message" column in the CSV and MESSAGE_TEMPLATE is not set');
     const unknown = [...cfg.messageTemplate.matchAll(/\{\{\s*([\w ]+?)\s*\}\}/g)]
       .map((m) => m[1].toLowerCase())
       .filter((k) => !header.includes(k));
     if (unknown.length) throw new Error(`MESSAGE_TEMPLATE references unknown columns: ${unknown.join(', ')}`);
   }
 
-  const writer = new SheetWriter(sheets, cfg, cols.status);
+  const writer = new CsvWriter(cfg.csvFile, csv, cols.status);
   if (cols.addManagedHeaders && !args.dryRun) {
-    await withGoogleRetry(
-      () =>
-        sheets.spreadsheets.values.update({
-          spreadsheetId: cfg.spreadsheetId,
-          range: `${quoteSheet(cfg.sheetName)}!${columnLetter(cols.status)}1`,
-          valueInputOption: 'RAW',
-          requestBody: { values: [MANAGED_COLUMNS] },
-        }),
-      cfg,
-    );
-    console.log(`Added status columns starting at column ${columnLetter(cols.status)}`);
+    csv.rawHeader.push(...MANAGED_COLUMNS);
+    console.log(`Adding status columns starting at column ${columnLetter(cols.status)}`);
   }
 
-  // Recover results from a previous run that died before writing them to the sheet.
+  // Recover results from a previous run that died before writing them to the CSV.
   fs.mkdirSync(cfg.journalDir, { recursive: true });
-  const journalFile = path.join(cfg.journalDir, `${cfg.spreadsheetId}-${cfg.sheetName.replace(/[^\w-]/g, '_')}.jsonl`);
+  const journalFile = path.join(cfg.journalDir, `${path.basename(cfg.csvFile).replace(/[^\w.-]/g, '_')}.jsonl`);
   const replay = Journal.replay(journalFile);
 
   const eligible = new Set(['', 'PENDING', STATUS.RETRY]);
@@ -579,12 +555,12 @@ async function main() {
 
   if (args.dryRun) {
     for (const job of jobs.slice(0, 3)) console.log(`  row ${job.row} -> ${job.phone}: ${job.body}`);
-    console.log('Dry run: nothing sent, sheet not modified.');
+    console.log('Dry run: nothing sent, CSV not modified.');
     return;
   }
 
   // Persist recovered/invalid rows, then start a fresh journal for this run.
-  await writer.flush();
+  await writer.flush({ force: cols.addManagedHeaders });
   if (fs.existsSync(journalFile)) fs.renameSync(journalFile, `${journalFile}.replayed-${Date.now()}`);
   if (!jobs.length) return;
 
@@ -613,7 +589,7 @@ async function main() {
   });
 
   const started = Date.now();
-  const flushTimer = setInterval(() => writer.flush().catch((err) => console.error(`Sheet write failed, will retry: ${err.message}`)), cfg.flushIntervalMs);
+  const flushTimer = setInterval(() => writer.flush().catch((err) => console.error(`CSV write failed, will retry: ${err.message}`)), cfg.flushIntervalMs);
   const progressTimer = setInterval(() => {
     const done = stats.SENT + stats.FAILED + stats.RETRY + stats.UNCERTAIN;
     const elapsed = (Date.now() - started) / 1000;
@@ -652,13 +628,13 @@ async function main() {
       await writer.flush();
       saved = writer.pending.size === 0;
     } catch (err) {
-      console.error(`Final sheet write failed (${err.message}), retrying...`);
+      console.error(`Final CSV write failed (${err.message}), retrying...`);
       await sleep(5_000);
     }
   }
   journal.close();
   if (saved) fs.renameSync(journalFile, `${journalFile}.done-${Date.now()}`);
-  else console.error(`Could not save all statuses to the sheet. They are in ${journalFile} and will be applied on the next run.`);
+  else console.error(`Could not save all statuses to ${cfg.csvFile}. They are in ${journalFile} and will be applied on the next run.`);
 
   const secs = (Date.now() - started) / 1000;
   const notAttempted = jobs.length - (stats.SENT + stats.FAILED + stats.RETRY + stats.UNCERTAIN);

@@ -1,0 +1,5 @@
+phone,name,order_id,message,status,message_sid,attempts,last_error,updated_at
+0491 570 006,Sam,100001,"Hi Sam, your order 100001 is ready for pickup. Reply STOP to opt out.",,,,,
++61 491 570 156,Alex,100002,"Hi Alex, your order 100002 is ready for pickup. Reply STOP to opt out.",,,,,
+0491 570 157,Jordan,100003,,,,,,
+0491 570 158,Taylor,100004,,,,,,
