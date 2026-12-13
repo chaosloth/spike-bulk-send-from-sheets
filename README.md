@@ -117,35 +117,21 @@ Set `VALIDITY_PERIOD_SECONDS` if messages that would arrive too late should be d
 
 ## How long will it take?
 
-Rough estimates. Submitting a message (the API call) and delivering it (the sender draining Twilio's queue) happen at the same time. A send is finished once both have caught up, so the slower of the two sets the total time.
+> **Assumption: 300 MPS.** All estimates below assume the senders in your Messaging Service have a **combined throughput of 300 messages per second (MPS)**. If your MPS is different, scale the delivery times to match: delivery time = records ÷ MPS. Ask your Twilio account team to confirm your actual MPS.
 
-**Delivery time**, set by the combined MPS of the senders in your Messaging Service:
+Submitting a message (the API call) and delivering it (the sender draining Twilio's queue) happen at the same time. A send is finished once both have caught up, so the slower of the two sets the total time. At 300 MPS a sender's ~4-hour queue holds about 4.3 million messages, so none of these volumes hit the queue-full limit (21611).
 
-| Records | 1 MPS (one long code) | 30 MPS | 100 MPS | 500 MPS |
+| Records | Delivery at 300 MPS | Node script: total | Apps Script on Google Workspace: total | Apps Script on consumer Gmail: total |
 |---|---|---|---|---|
-| 10,000 | ~2.8 h | ~6 min | ~2 min | ~20 s |
-| 100,000 | ~28 h ✗ | ~56 min | ~17 min | ~3.5 min |
-| 500,000 | ~5.8 days ✗ | ~4.6 h ✗ | ~83 min | ~17 min |
+| 10,000 | ~35 s | **~35 s** | **~5–10 min** | **~5–10 min** |
+| 100,000 | ~5.5 min | **~6 min** | **~1–1.5 h**, possibly spilling into day 2 (daily quota) | **~5 days** (20k/day quota) |
+| 500,000 | ~28 min | **~28 min** | **~5–6 days** (100k/day quota) | **~25 days**, so use the Node script |
 
-✗ = more than the ~4 hours a sender can queue. Twilio returns 21611 (queue full), and the scripts slow down to the rate the senders can drain. These rows are still sent, just at the sender's MPS.
+How the totals are worked out:
 
-**Submission time, Node script.** This assumes the API accepts about 500 requests/s, which is typical for ~100 concurrent requests at ~200 ms latency. Your account's limit may be higher or lower, so confirm with Twilio.
-
-| Records | Submission | Notes |
-|---|---|---|
-| 10,000 | ~20 s | |
-| 100,000 | ~3–4 min | |
-| 500,000 | ~17 min | Finishes the same day; delivery time usually dominates |
-
-**Submission time, Apps Script.** This assumes ~1–2 s per batch of 50 (fetchAll plus sheet writes), or 25–50 messages/s while running. Each execution runs ~4 min, then the next starts about a minute later, so the effective rate is ~20–35 messages/s.
-
-| Records | Google Workspace (~100k UrlFetch/day, 6 h triggers/day) | Consumer Gmail (~20k UrlFetch/day, 90 min triggers/day) |
-|---|---|---|
-| 10,000 | ~5–10 min | ~5–10 min |
-| 100,000 | ~1–1.5 h, but right at the daily quota, so the last rows may spill into day 2 | ~5 days (20k/day) |
-| 500,000 | ~5–6 days (100k/day) | ~25 days, so use the Node script |
-
-The UrlFetch quota is shared with any other scripts on the same Google account, so leave headroom. For anything above ~80k in a day, use the Node script.
+- **Node script.** This assumes the Twilio API accepts about 500 requests/s, which is typical for ~100 concurrent requests at ~200 ms latency. That's faster than 300 MPS, so delivery sets the total time. Submission alone takes about 20 s, 3.5 min and 17 min for 10k, 100k and 500k. If your account's API limit is below 300 requests/s, submission becomes the slower step instead, so confirm the limit with Twilio.
+- **Apps Script.** This assumes ~1–2 s per batch of 50 (fetchAll plus sheet writes), or 25–50 messages/s while running. Each execution runs ~4 min and the next starts about a minute later, so the effective rate is ~20–35 messages/s. That's far below 300 MPS, so submission sets the total time and delivery keeps up.
+- **Apps Script quotas.** Google caps outbound requests at about 100k a day on Workspace (with 6 h of trigger runtime a day) and about 20k a day on consumer Gmail (90 min a day). The cap is shared with any other scripts on the same Google account, so leave headroom. For anything above ~80k in a day, use the Node script.
 
 ## Tests
 
