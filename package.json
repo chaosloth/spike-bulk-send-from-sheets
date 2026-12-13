@@ -1,0 +1,21 @@
+{
+  "name": "sheets-bulk-sms",
+  "version": "1.0.0",
+  "description": "High-volume SMS sender: Google Sheet -> Twilio with 429 backoff and per-row status tracking",
+  "type": "module",
+  "main": "send-sms.js",
+  "bin": {
+    "send-sms": "./send-sms.js"
+  },
+  "scripts": {
+    "send": "node send-sms.js",
+    "dry-run": "node send-sms.js --dry-run",
+    "test": "node --test test/"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "googleapis": "^144.0.0"
+  }
+}
