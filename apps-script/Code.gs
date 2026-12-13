@@ -3,14 +3,19 @@
  *
  * Paste this file into Extensions > Apps Script on the sheet that holds the
  * recipients. It adds a "Bulk SMS" menu to the sheet. It:
- *   - sends in parallel batches with UrlFetchApp.fetchAll
- *   - retries 429/503/21611 with backoff and halves the batch size while throttled
+ *   - SEND_MODE=bulk (default), personalised bulk: one MESSAGE_TEMPLATE for everyone,
+ *     filled in from each row's columns, sent to up to 10,000 recipients per request with
+ *     the Twilio Bulk Messaging API. Sheet layout: recipients-bulk-template.csv
+ *   - SEND_MODE=single, unique per row: each row's own `message` text, one request per
+ *     message, in parallel batches with UrlFetchApp.fetchAll. Sheet layout:
+ *     recipients-unique-template.csv
+ *   - retries 429/503/21611 with backoff (single mode also halves the batch size while throttled)
  *   - writes a per-row status after every batch, so a run can always be resumed
  *   - stops before the 6-minute execution limit and schedules a trigger to
  *     continue, so it keeps going until every row is done
  *
  * Configuration goes in Project Settings > Script Properties (see README.md).
- * The sheet layout matches recipients-template.csv and the Node script.
+ * The sheet layouts and statuses match the Node script.
  */
 
 // Columns the script owns. They must sit next to each other, in this order.
@@ -23,7 +28,10 @@ var STATUS = {
   RETRY: 'RETRY', // Throttled / not finished. Picked up automatically.
   UNCERTAIN: 'UNCERTAIN', // Request may or may not have reached Twilio. Check logs; resent only via "include UNCERTAIN".
   SENDING: 'SENDING', // Request in flight. Becomes UNCERTAIN if the execution died before writing a result.
+  SUBMITTED: 'SUBMITTED', // Bulk mode: accepted in a bulk request (message_sid = operation ID), result not recorded yet. Never resent.
 };
+
+var MESSAGE_FAILED_STATUSES = ['FAILED', 'UNDELIVERED', 'CANCELED'];
 
 // 20003 auth, 21212 invalid From, 21606 From not SMS-capable, 21608 trial account.
 var FATAL_CODES = [20003, 21212, 21606, 21608];
@@ -78,13 +86,20 @@ function dryRun() {
   var data = loadSheet_(cfg);
   var plan = planJobs_(data, cfg, { retryFailed: false, retryUncertain: false });
   var lines = [
-    'Rows: ' + data.rowCount + ' | to send: ' + plan.jobs.length + ' | invalid: ' + plan.invalid + ' | interrupted (will become UNCERTAIN): ' + plan.recovered,
+    'Mode: ' + (cfg.sendMode === 'bulk' ? 'personalised bulk' : 'unique per row') + ' | rows: ' + data.rowCount + ' | to send: ' + plan.jobs.length + ' | invalid: ' + plan.invalid + ' | interrupted (will become UNCERTAIN): ' + plan.recovered,
     'Skipped by status: ' + JSON.stringify(plan.skipped),
     '',
   ];
   plan.jobs.slice(0, 3).forEach(function (job) {
     lines.push('Row ' + job.row + ' -> ' + job.phone + ': ' + job.body);
   });
+  if (cfg.sendMode === 'bulk') {
+    var chunks = buildChunks_(plan.jobs, cfg);
+    lines.push('Template sent to Twilio: ' + cfg.bulkText);
+    if (plan.jobs[0]) lines.push('Variables for row ' + plan.jobs[0].row + ': ' + JSON.stringify(plan.jobs[0].variables));
+    lines.push(chunks.length + ' bulk request(s)' +
+      (cfg.bulkFrom ? ' from ' + JSON.stringify(cfg.bulkFrom) : '; no sender set, so Twilio uses the account default'));
+  }
   plan.problems.slice(0, 5).forEach(function (p) {
     lines.push('Row ' + p.row + ' would be FAILED: ' + p.error);
   });
@@ -140,7 +155,20 @@ function loadConfig_(requireTwilio) {
     maxConsecutiveFailures: num('MAX_CONSECUTIVE_FAILURES', 50),
     statusCallback: p.STATUS_CALLBACK_URL || '',
     validityPeriod: p.VALIDITY_PERIOD_SECONDS || '',
+    sendMode: (p.SEND_MODE || 'bulk').toLowerCase(),
+    bulkBase: (p.TWILIO_BULK_API_BASE || 'https://comms.twilio.com/v1').replace(/\/$/, ''),
+    bulkChunkSize: Math.min(num('BULK_CHUNK_SIZE', 10000), 10000),
+    bulkMaxBytes: num('BULK_MAX_BYTES', 9000000), // the API rejects bodies over 10MB
+    bulkPollMs: num('BULK_POLL_SECONDS', 15) * 1000,
   };
+  if (cfg.sendMode !== 'bulk' && cfg.sendMode !== 'single') throw new Error('SEND_MODE must be "bulk" or "single"');
+
+  // Bulk API sender: a sender pool, a sender ID, or a phone number. If none is
+  // set the request has no `from` and Twilio picks the account's default.
+  if (p.TWILIO_SENDER_POOL_ID) cfg.bulkFrom = { senderPoolId: p.TWILIO_SENDER_POOL_ID, channels: { filterIn: ['SMS'] } };
+  else if (p.TWILIO_SENDER_ID) cfg.bulkFrom = { senderId: p.TWILIO_SENDER_ID };
+  else if (p.TWILIO_FROM) cfg.bulkFrom = { address: p.TWILIO_FROM, channel: 'SMS' };
+  else cfg.bulkFrom = null;
   if (!requireTwilio) return cfg;
 
   var need = function (key) {
@@ -156,7 +184,7 @@ function loadConfig_(requireTwilio) {
   cfg.authHeader = 'Basic ' + Utilities.base64Encode(user + ':' + secret);
   cfg.messagingServiceSid = p.TWILIO_MESSAGING_SERVICE_SID || '';
   cfg.from = p.TWILIO_FROM || '';
-  if (!cfg.messagingServiceSid && !cfg.from) {
+  if (cfg.sendMode === 'single' && !cfg.messagingServiceSid && !cfg.from) {
     throw new Error('Set Script Property TWILIO_MESSAGING_SERVICE_SID (recommended) or TWILIO_FROM');
   }
   return cfg;
@@ -311,6 +339,21 @@ function writeRows_(data, rows) {
 // before sending starts (invalid rows, rows left SENDING by a dead execution).
 function planJobs_(data, cfg, run) {
   var cols = data.cols;
+  var liquid = null;
+  if (cfg.sendMode === 'bulk') {
+    // Personalised bulk: one template for everyone. Per-row text belongs in single mode.
+    var hasRowText = cols.message !== null && data.display.slice(1).some(function (r) {
+      return String(r[cols.message] || '').trim() !== '';
+    });
+    if (hasRowText) {
+      throw new Error('Bulk mode sends one MESSAGE_TEMPLATE to everyone, but this sheet has per-row text in its ' +
+        '"message" column. Set SEND_MODE=single for unique messages per row, or remove the message column.');
+    }
+    if (!cfg.messageTemplate) throw new Error('Bulk mode needs Script Property MESSAGE_TEMPLATE, e.g. "Hi {{name}}, your order {{order_id}} is ready."');
+    cols = Object.assign({}, cols, { message: null });
+    liquid = toLiquid_(cfg.messageTemplate);
+    cfg.bulkText = liquid.text;
+  }
   if (cols.message === null) {
     if (!cfg.messageTemplate) throw new Error('No "message" column in the sheet and Script Property MESSAGE_TEMPLATE is not set');
     var unknown = [];
@@ -342,7 +385,8 @@ function planJobs_(data, cfg, run) {
 
     if (status === STATUS.SENDING) {
       // A previous execution died with this request in flight: it may have been sent.
-      setManaged_(data, row, STATUS.UNCERTAIN, '', prevAttempts, 'run interrupted mid-request; check Twilio logs before resending');
+      // Keeps message_sid, which holds the bulk request's batch tag in bulk mode.
+      setManaged_(data, row, STATUS.UNCERTAIN, m[1] || '', prevAttempts, 'run interrupted mid-request; check Twilio logs before resending');
       updates.push(row);
       recovered++;
       status = STATUS.UNCERTAIN;
@@ -376,7 +420,9 @@ function planJobs_(data, cfg, run) {
       fail('empty message body');
       continue;
     }
-    jobs.push({ row: row, phone: phone, body: body, attempts: prevAttempts, tries: 0, prevStatus: status });
+    var job = { row: row, phone: phone, body: body, attempts: prevAttempts, tries: 0, prevStatus: status };
+    if (liquid) job.variables = bulkVariables_(liquid, data.header, r);
+    jobs.push(job);
   }
   return { jobs: jobs, updates: updates, problems: problems, skipped: skipped, invalid: invalid, recovered: recovered };
 }
@@ -416,7 +462,494 @@ function scheduleContinuation_(afterMs) {
   ScriptApp.newTrigger(CONTINUE_HANDLER).timeBased().after(afterMs).create();
 }
 
-// Sends batches until done, stopped, or close to the execution time limit.
+// ---------------------------------------------------------------------------
+// Twilio Bulk Messaging API (SEND_MODE=bulk, Public Beta)
+// https://www.twilio.com/docs/bulk-messaging
+//
+// One POST carries up to 10,000 recipients and returns 202 with an operation
+// ID. Twilio then creates one Message per recipient in the background, so rows
+// go to SUBMITTED first and get their final SENT/FAILED once the operation
+// completes and its Messages are listed. 500k rows take about 50 requests,
+// far below the daily UrlFetch quota.
+// ---------------------------------------------------------------------------
+
+function phoneKey_(address) {
+  return String(address == null ? '' : address).replace(/\D/g, '');
+}
+
+// Splits jobs into requests of at most bulkChunkSize recipients and about
+// bulkMaxBytes of JSON. A phone number appears at most once per request, so
+// results can be matched back to rows by address; repeats move to a later request.
+function buildChunks_(jobs, cfg) {
+  var chunks = [];
+  var pending = jobs;
+  while (pending.length) {
+    var deferred = [];
+    var chunk = [];
+    var seen = {};
+    var bytes = 0;
+    pending.forEach(function (job) {
+      var key = phoneKey_(job.phone);
+      if (seen[key]) {
+        deferred.push(job);
+        return;
+      }
+      var size = JSON.stringify(job.variables || job.body).length * 3 + 80; // worst-case UTF-8 size
+      if (chunk.length && (chunk.length >= cfg.bulkChunkSize || bytes + size > cfg.bulkMaxBytes)) {
+        chunks.push(chunk);
+        chunk = [];
+        seen = {};
+        bytes = 0;
+      }
+      chunk.push(job);
+      seen[key] = true;
+      bytes += size;
+    });
+    if (chunk.length) chunks.push(chunk);
+    pending = deferred;
+  }
+  return chunks;
+}
+
+// Converts MESSAGE_TEMPLATE into the Liquid text the Bulk Messaging API renders
+// per recipient. {{ Order ID }} becomes {{order_id}}; `vars` lists which sheet
+// column fills each Liquid variable.
+function toLiquid_(template) {
+  if (template.indexOf('{%') !== -1) throw new Error('MESSAGE_TEMPLATE cannot contain "{%" in bulk mode');
+  var vars = [];
+  var text = template.replace(/\{\{\s*([\w ]+?)\s*\}\}/g, function (_, key) {
+    var column = key.toLowerCase();
+    var v = vars.filter(function (x) { return x.column === column; })[0];
+    if (!v) {
+      var name = column.replace(/\W+/g, '_');
+      while (vars.some(function (x) { return x.name === name; })) name += '_';
+      v = { name: name, column: column };
+      vars.push(v);
+    }
+    return '{{' + v.name + '}}';
+  });
+  return { text: text, vars: vars };
+}
+
+function bulkVariables_(liquid, header, row) {
+  var variables = {};
+  liquid.vars.forEach(function (v) {
+    var value = row[header.indexOf(v.column)];
+    variables[v.name] = String(value == null ? '' : value);
+  });
+  return variables;
+}
+
+// One templated message for the whole request; each recipient carries the
+// variables that personalise it.
+function bulkPayload_(chunk, cfg, tag) {
+  var payload = {
+    to: chunk.map(function (job) {
+      return { address: job.phone, channel: 'PHONE', variables: job.variables };
+    }),
+    content: { text: cfg.bulkText },
+    tags: { batch: tag },
+  };
+  if (cfg.bulkFrom) payload.from = cfg.bulkFrom;
+  return payload;
+}
+
+function classifyBulkSubmit_(status, data, header) {
+  var errors = data && Array.isArray(data.errors) ? data.errors : [];
+  var describe = function (e) {
+    return 'code ' + e.code + (e.message ? ': ' + e.message : '');
+  };
+  var error = 'HTTP ' + status + (errors.length ? ' ' + errors.map(describe).join('; ') : '');
+
+  if (status >= 200 && status < 300) {
+    var operationId = (data && data.operationId) || header('operationid') || String(header('location') || '').split('/').pop();
+    return operationId ? { kind: 'accepted', operationId: operationId } : { kind: 'uncertain', error: 'HTTP ' + status + ' without an operation ID' };
+  }
+  // 429/503: Twilio rejected the whole request, so retrying cannot double-send.
+  if (status === 429 || status === 503) return { kind: 'throttle', error: error, retryAfterMs: parseRetryAfter_(header('retry-after')) };
+  // 400 naming specific recipients ($.to[17].address): drop those rows and resend the rest.
+  // Any other 400 is about the request itself and would fail every request.
+  if (status === 400 && errors.length) {
+    var invalid = {};
+    for (var i = 0; i < errors.length; i++) {
+      var m = /^\$\.to\[(\d+)\]/.exec(errors[i].context || '');
+      if (!m) return { kind: 'fatal', error: error };
+      invalid[m[1]] = invalid[m[1]] ? invalid[m[1]] + '; ' + describe(errors[i]) : describe(errors[i]);
+    }
+    return { kind: 'invalid', error: error, invalid: invalid };
+  }
+  if (status >= 400 && status < 500) return { kind: 'fatal', error: error };
+  // 500: the docs say not to retry; the operation may or may not exist.
+  return { kind: 'uncertain', error: error };
+}
+
+// Submits one chunk and writes its rows' statuses. Returns { fatal } or
+// { quota } when the run should stop, otherwise {}.
+function submitChunk_(chunk, cfg, data, stats) {
+  var tag = 'b' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  var lookup = 'check GET ' + cfg.bulkBase + '/Messages?tags=batch:' + tag + ' before resending';
+  var remaining = chunk;
+  var throttles = 0;
+  var mark = function (jobs, status, error, sid) {
+    jobs.forEach(function (job) {
+      setManaged_(data, job.row, status, sid || '', job.attempts, error);
+    });
+    writeRows_(data, jobs.map(function (job) { return job.row; }));
+  };
+
+  while (remaining.length) {
+    // Record the in-flight state first, so a hard kill leaves SENDING (later UNCERTAIN) rather than a resend.
+    remaining.forEach(function (job) { job.attempts++; });
+    mark(remaining, STATUS.SENDING, '', 'batch:' + tag);
+    SpreadsheetApp.flush();
+
+    var res;
+    try {
+      res = UrlFetchApp.fetch(cfg.bulkBase + '/Messages', {
+        method: 'post',
+        contentType: 'application/json',
+        headers: { Authorization: cfg.authHeader },
+        payload: JSON.stringify(bulkPayload_(remaining, cfg, tag)),
+        muteHttpExceptions: true,
+        followRedirects: false,
+      });
+    } catch (err) {
+      // The request threw, so we can't tell whether Twilio created the operation.
+      var msg = String(err && err.message ? err.message : err);
+      mark(remaining, STATUS.UNCERTAIN, 'request error: ' + msg + '; ' + lookup, 'batch:' + tag);
+      stats.uncertain += remaining.length;
+      return /too many times|quota|limit exceeded/i.test(msg) ? { quota: msg } : {};
+    }
+    var body = {};
+    try {
+      body = JSON.parse(res.getContentText() || '{}');
+    } catch (e) {
+      // Empty or non-JSON body (202 has an empty body).
+    }
+    var headers = res.getHeaders();
+    var outcome = classifyBulkSubmit_(res.getResponseCode(), body, function (name) { return headerValue_(headers, name); });
+
+    switch (outcome.kind) {
+      case 'accepted':
+        mark(remaining, STATUS.SUBMITTED, '', outcome.operationId);
+        stats.submitted += remaining.length;
+        return {};
+      case 'invalid':
+        var rejected = remaining.filter(function (job, i) { return outcome.invalid[i]; });
+        if (!rejected.length) {
+          mark(remaining, STATUS.RETRY, outcome.error);
+          stats.retry += remaining.length;
+          return { fatal: outcome.error };
+        }
+        remaining.forEach(function (job, i) {
+          if (outcome.invalid[i]) setManaged_(data, job.row, STATUS.FAILED, '', job.attempts, outcome.invalid[i]);
+        });
+        writeRows_(data, rejected.map(function (job) { return job.row; }));
+        stats.failed += rejected.length;
+        remaining = remaining.filter(function (job, i) { return !outcome.invalid[i]; });
+        break;
+      case 'throttle':
+        stats.throttled++;
+        throttles++;
+        // RETRY on the sheet so the rows are picked up again if this execution ends first.
+        var gaveUp = throttles >= cfg.maxAttempts;
+        mark(remaining, STATUS.RETRY, (gaveUp ? 'gave up after ' + throttles + ' attempts: ' : '') + outcome.error);
+        if (gaveUp) {
+          stats.retry += remaining.length;
+          return {};
+        }
+        Utilities.sleep(Math.min(cfg.maxBackoffMs, Math.max(outcome.retryAfterMs || 0, backoffMs_(throttles, cfg))));
+        break;
+      case 'fatal':
+        mark(remaining, STATUS.RETRY, outcome.error);
+        stats.retry += remaining.length;
+        return { fatal: outcome.error };
+      default:
+        mark(remaining, STATUS.UNCERTAIN, outcome.error + '; ' + lookup, 'batch:' + tag);
+        stats.uncertain += remaining.length;
+        return {};
+    }
+  }
+  return {};
+}
+
+// GETs are safe to retry. Returns the parsed body, { notFound: true } on 404,
+// or null if Twilio couldn't be reached right now.
+function bulkGet_(url, cfg) {
+  for (var attempt = 1; attempt <= 3; attempt++) {
+    var res;
+    try {
+      res = UrlFetchApp.fetch(url, { headers: { Authorization: cfg.authHeader }, muteHttpExceptions: true });
+    } catch (err) {
+      console.log('GET ' + url + ' failed: ' + err);
+      Utilities.sleep(backoffMs_(attempt, cfg));
+      continue;
+    }
+    var code = res.getResponseCode();
+    if (code >= 200 && code < 300) return JSON.parse(res.getContentText() || '{}');
+    if (code === 404) return { notFound: true };
+    if (code !== 429 && code < 500) throw new Error('GET ' + url + ' -> HTTP ' + code + ' ' + res.getContentText());
+    Utilities.sleep(Math.min(cfg.maxBackoffMs, parseRetryAfter_(headerValue_(res.getHeaders(), 'retry-after')) || backoffMs_(attempt, cfg)));
+  }
+  return null;
+}
+
+// Returns { done: false } while processing (or unreachable), { notFound: true },
+// or { done: true, status, messages: { phoneKey: message } }.
+function fetchOperationResults_(operationId, cfg) {
+  var op = bulkGet_(cfg.bulkBase + '/Messages/Operations/' + encodeURIComponent(operationId), cfg);
+  if (!op) return { done: false };
+  if (op.notFound) return op;
+  if (op.status !== 'COMPLETED' && op.status !== 'CANCELED') return { done: false };
+  var messages = {};
+  var pageToken = null;
+  do {
+    var url = cfg.bulkBase + '/Messages?operationId=' + encodeURIComponent(operationId) + '&pageSize=1000' +
+      (pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : '');
+    var page = bulkGet_(url, cfg);
+    if (!page || page.notFound) return { done: false };
+    (page.messages || []).forEach(function (message) {
+      (message.to || []).forEach(function (to) { messages[phoneKey_(to.address)] = message; });
+    });
+    pageToken = page.pagination && page.pagination.next;
+  } while (pageToken);
+  return { done: true, status: op.status, messages: messages };
+}
+
+// Records results for SUBMITTED rows whose operation has completed. Checks
+// operations oldest first and stops at the first one still processing (later
+// ones almost certainly are too), to keep UrlFetch calls low.
+// Returns the number of operations still waiting.
+function reconcileBulk_(cfg, data, stats) {
+  var ops = [];
+  var rowsByOp = {};
+  data.managed.forEach(function (m, i) {
+    if (String(m[0]).toUpperCase() !== STATUS.SUBMITTED || !m[1]) return;
+    var id = String(m[1]);
+    if (!rowsByOp[id]) {
+      rowsByOp[id] = [];
+      ops.push(id);
+    }
+    rowsByOp[id].push(i + 2);
+  });
+
+  for (var k = 0; k < ops.length; k++) {
+    var rows = rowsByOp[ops[k]];
+    var result = fetchOperationResults_(ops[k], cfg);
+    if (!result.done && !result.notFound) return ops.length - k;
+    rows.forEach(function (row) {
+      var attempts = Number(data.managed[row - 2][2]) || 0;
+      if (result.notFound) {
+        setManaged_(data, row, STATUS.UNCERTAIN, ops[k], attempts, 'operation not found; check the Twilio console before resending');
+        stats.uncertain++;
+        return;
+      }
+      var phone = normalizePhone_(data.display[row - 1][data.cols.phone], cfg.defaultCountryCode);
+      var message = result.messages[phoneKey_(phone)];
+      if (!message) {
+        var why = result.status === 'CANCELED' ? 'operation was canceled' : 'unaddressable: no route from the sender to this number';
+        setManaged_(data, row, STATUS.FAILED, '', attempts, 'no message created (' + why + ')');
+        stats.failed++;
+      } else if (MESSAGE_FAILED_STATUSES.indexOf(message.status) !== -1) {
+        setManaged_(data, row, STATUS.FAILED, message.id, attempts, 'Twilio message status ' + message.status);
+        stats.failed++;
+      } else {
+        setManaged_(data, row, STATUS.SENT, message.id, attempts, '');
+        stats.sent++;
+      }
+    });
+    writeRows_(data, rows);
+  }
+  return 0;
+}
+
+// Bulk mode: submit every chunk, then wait for the operations to complete
+// and record results. Hands over to a trigger if time runs out.
+// Returns this execution's outcome text.
+function runBulk_(cfg, data, plan, started, stats) {
+  var props = PropertiesService.getScriptProperties();
+  var timeLeft = function () {
+    return cfg.maxRuntimeMs - (Date.now() - started);
+  };
+  var chunks = buildChunks_(plan.jobs, cfg);
+  for (var c = 0; c < chunks.length; c++) {
+    if (!getRun_()) return 'stopped by user';
+    if (timeLeft() < 0) {
+      scheduleContinuation_(cfg.continueAfterMs);
+      return 'paused for the execution time limit after ' + c + ' of ' + chunks.length + ' bulk requests; continuing in ' + cfg.continueAfterMs / 1000 + 's';
+    }
+    var res = submitChunk_(chunks[c], cfg, data, stats);
+    if (res.fatal) {
+      props.deleteProperty(RUN_KEY);
+      return 'stopped: ' + res.fatal;
+    }
+    if (res.quota) {
+      scheduleContinuation_(cfg.quotaResumeMs);
+      return 'daily UrlFetch quota reached; resuming in ' + cfg.quotaResumeMs / 3600000 + 'h (' + res.quota + ')';
+    }
+  }
+
+  for (;;) {
+    var waiting = reconcileBulk_(cfg, data, stats);
+    if (!waiting) {
+      // Rows left RETRY (still throttled after MAX_ATTEMPTS) are sent by the next Start sending.
+      props.deleteProperty(RUN_KEY);
+      return 'finished';
+    }
+    if (!getRun_()) return 'stopped by user';
+    if (timeLeft() < cfg.bulkPollMs) {
+      scheduleContinuation_(cfg.continueAfterMs);
+      return waiting + ' bulk operation(s) still processing; checking again in ' + cfg.continueAfterMs / 1000 + 's';
+    }
+    Utilities.sleep(cfg.bulkPollMs);
+  }
+}
+
+// One request per message (SEND_MODE=single): parallel batches via fetchAll.
+// Returns this execution's outcome text.
+function runSingle_(cfg, data, plan, started, stats) {
+  var props = PropertiesService.getScriptProperties();
+  var jobs = plan.jobs;
+  var next = 0;
+  var retryQueue = [];
+  var batchSize = cfg.batchSize;
+  var cleanBatches = 0;
+  var throttleStreak = 0;
+  var consecutiveFailures = 0;
+
+  for (;;) {
+    if (!getRun_()) {
+      return 'stopped by user';
+    }
+    if (Date.now() - started > cfg.maxRuntimeMs) {
+      scheduleContinuation_(cfg.continueAfterMs);
+      return 'paused for the execution time limit; continuing in ' + cfg.continueAfterMs / 1000 + 's';
+    }
+
+    var batch = retryQueue.splice(0, batchSize);
+    while (batch.length < batchSize && next < jobs.length) batch.push(jobs[next++]);
+    if (!batch.length) {
+      props.deleteProperty(RUN_KEY);
+      return 'finished';
+    }
+
+    // Record the in-flight state first, so a hard kill leaves SENDING (later UNCERTAIN) rather than a resend.
+    var rows = batch.map(function (job) {
+      setManaged_(data, job.row, STATUS.SENDING, '', job.attempts + 1, '');
+      return job.row;
+    });
+    writeRows_(data, rows);
+    SpreadsheetApp.flush();
+
+    var batchStarted = Date.now();
+    var responses;
+    try {
+      responses = UrlFetchApp.fetchAll(batch.map(function (job) { return buildRequest_(job, cfg); }));
+    } catch (err) {
+      // fetchAll threw, so we can't tell which requests reached Twilio.
+      var msg = String(err && err.message ? err.message : err);
+      batch.forEach(function (job) {
+        job.attempts++;
+        setManaged_(data, job.row, STATUS.UNCERTAIN, '', job.attempts, 'request error: ' + msg);
+        stats.uncertain++;
+      });
+      writeRows_(data, rows);
+      if (/too many times|quota|limit exceeded/i.test(msg)) {
+        // Daily UrlFetch quota is used up. Try again once it has reset.
+        scheduleContinuation_(cfg.quotaResumeMs);
+        return 'daily UrlFetch quota reached; resuming in ' + cfg.quotaResumeMs / 3600000 + 'h (' + msg + ')';
+      }
+      consecutiveFailures += batch.length;
+      if (consecutiveFailures >= cfg.maxConsecutiveFailures) {
+        props.deleteProperty(RUN_KEY);
+        return 'stopped after repeated request errors: ' + msg;
+      }
+      continue;
+    }
+
+    var fatal = null;
+    var throttled = 0;
+    var waitMs = 0;
+    batch.forEach(function (job, i) {
+      var res = responses[i];
+      var data_ = {};
+      try {
+        data_ = JSON.parse(res.getContentText());
+      } catch (e) {
+        // Non-JSON body; classify on status alone.
+      }
+      var result = classifyResponse_(res.getResponseCode(), data_, headerValue_(res.getHeaders(), 'retry-after'));
+      job.attempts++;
+      job.tries++;
+      switch (result.kind) {
+        case 'sent':
+          setManaged_(data, job.row, STATUS.SENT, result.sid, job.attempts, '');
+          stats.sent++;
+          consecutiveFailures = 0;
+          break;
+        case 'failed':
+          setManaged_(data, job.row, STATUS.FAILED, '', job.attempts, result.error);
+          stats.failed++;
+          consecutiveFailures++;
+          break;
+        case 'uncertain':
+          setManaged_(data, job.row, STATUS.UNCERTAIN, '', job.attempts, result.error);
+          stats.uncertain++;
+          consecutiveFailures++;
+          break;
+        case 'fatal':
+          fatal = result.error;
+          setManaged_(data, job.row, STATUS.RETRY, '', job.attempts, result.error);
+          stats.retry++;
+          break;
+        case 'throttle':
+          throttled++;
+          stats.throttled++;
+          if (job.tries >= cfg.maxAttempts) {
+            setManaged_(data, job.row, STATUS.RETRY, '', job.attempts, 'gave up after ' + job.tries + ' attempts: ' + result.error);
+            stats.retry++;
+          } else {
+            // RETRY on the sheet so the row is picked up again if this execution ends first.
+            setManaged_(data, job.row, STATUS.RETRY, '', job.attempts, result.error);
+            retryQueue.push(job);
+          }
+          if (result.retryAfterMs) waitMs = Math.max(waitMs, result.retryAfterMs);
+          break;
+      }
+    });
+    writeRows_(data, rows);
+
+    if (fatal) {
+      props.deleteProperty(RUN_KEY);
+      return 'stopped: ' + fatal;
+    }
+    if (consecutiveFailures >= cfg.maxConsecutiveFailures) {
+      props.deleteProperty(RUN_KEY);
+      return 'stopped after ' + consecutiveFailures + ' consecutive failures';
+    }
+
+    if (throttled) {
+      // Back off and shrink the batch, so fewer requests are in flight at once.
+      batchSize = Math.max(cfg.minBatchSize, Math.floor(batchSize / 2));
+      cleanBatches = 0;
+      throttleStreak++;
+      Utilities.sleep(Math.min(cfg.maxBackoffMs, Math.max(waitMs, backoffMs_(throttleStreak, cfg))));
+    } else {
+      throttleStreak = 0;
+      if (++cleanBatches >= 3 && batchSize < cfg.batchSize) {
+        batchSize = Math.min(cfg.batchSize, batchSize + Math.max(1, Math.ceil(cfg.batchSize / 10)));
+        cleanBatches = 0;
+      }
+      if (cfg.maxMps > 0) {
+        var minMs = (batch.length / cfg.maxMps) * 1000;
+        var elapsed = Date.now() - batchStarted;
+        if (elapsed < minMs) Utilities.sleep(minMs - elapsed);
+      }
+    }
+  }
+}
+
+// Sends until done, stopped, or close to the execution time limit.
 // Returns a one-line summary of this execution.
 function runBatches_(run) {
   var lock = LockService.getScriptLock();
@@ -426,7 +959,7 @@ function runBatches_(run) {
   }
   var started = Date.now();
   var props = PropertiesService.getScriptProperties();
-  var stats = { sent: 0, failed: 0, retry: 0, uncertain: 0, throttled: 0 };
+  var stats = { sent: 0, failed: 0, retry: 0, uncertain: 0, submitted: 0, throttled: 0 };
   var outcome = '';
   try {
     deleteContinuationTriggers_();
@@ -439,157 +972,13 @@ function runBatches_(run) {
     writeRows_(data, plan.updates);
     SpreadsheetApp.flush();
 
-    var jobs = plan.jobs;
-    var next = 0;
-    var retryQueue = [];
-    var batchSize = cfg.batchSize;
-    var cleanBatches = 0;
-    var throttleStreak = 0;
-    var consecutiveFailures = 0;
-
-    for (;;) {
-      if (!getRun_()) {
-        outcome = 'stopped by user';
-        break;
-      }
-      if (Date.now() - started > cfg.maxRuntimeMs) {
-        scheduleContinuation_(cfg.continueAfterMs);
-        outcome = 'paused for the execution time limit; continuing in ' + cfg.continueAfterMs / 1000 + 's';
-        break;
-      }
-
-      var batch = retryQueue.splice(0, batchSize);
-      while (batch.length < batchSize && next < jobs.length) batch.push(jobs[next++]);
-      if (!batch.length) {
-        props.deleteProperty(RUN_KEY);
-        outcome = 'finished';
-        break;
-      }
-
-      // Record the in-flight state first, so a hard kill leaves SENDING (later UNCERTAIN) rather than a resend.
-      var rows = batch.map(function (job) {
-        setManaged_(data, job.row, STATUS.SENDING, '', job.attempts + 1, '');
-        return job.row;
-      });
-      writeRows_(data, rows);
-      SpreadsheetApp.flush();
-
-      var batchStarted = Date.now();
-      var responses;
-      try {
-        responses = UrlFetchApp.fetchAll(batch.map(function (job) { return buildRequest_(job, cfg); }));
-      } catch (err) {
-        // fetchAll threw, so we can't tell which requests reached Twilio.
-        var msg = String(err && err.message ? err.message : err);
-        batch.forEach(function (job) {
-          job.attempts++;
-          setManaged_(data, job.row, STATUS.UNCERTAIN, '', job.attempts, 'request error: ' + msg);
-          stats.uncertain++;
-        });
-        writeRows_(data, rows);
-        if (/too many times|quota|limit exceeded/i.test(msg)) {
-          // Daily UrlFetch quota is used up. Try again once it has reset.
-          scheduleContinuation_(cfg.quotaResumeMs);
-          outcome = 'daily UrlFetch quota reached; resuming in ' + cfg.quotaResumeMs / 3600000 + 'h (' + msg + ')';
-          break;
-        }
-        consecutiveFailures += batch.length;
-        if (consecutiveFailures >= cfg.maxConsecutiveFailures) {
-          props.deleteProperty(RUN_KEY);
-          outcome = 'stopped after repeated request errors: ' + msg;
-          break;
-        }
-        continue;
-      }
-
-      var fatal = null;
-      var throttled = 0;
-      var waitMs = 0;
-      batch.forEach(function (job, i) {
-        var res = responses[i];
-        var data_ = {};
-        try {
-          data_ = JSON.parse(res.getContentText());
-        } catch (e) {
-          // Non-JSON body; classify on status alone.
-        }
-        var result = classifyResponse_(res.getResponseCode(), data_, headerValue_(res.getHeaders(), 'retry-after'));
-        job.attempts++;
-        job.tries++;
-        switch (result.kind) {
-          case 'sent':
-            setManaged_(data, job.row, STATUS.SENT, result.sid, job.attempts, '');
-            stats.sent++;
-            consecutiveFailures = 0;
-            break;
-          case 'failed':
-            setManaged_(data, job.row, STATUS.FAILED, '', job.attempts, result.error);
-            stats.failed++;
-            consecutiveFailures++;
-            break;
-          case 'uncertain':
-            setManaged_(data, job.row, STATUS.UNCERTAIN, '', job.attempts, result.error);
-            stats.uncertain++;
-            consecutiveFailures++;
-            break;
-          case 'fatal':
-            fatal = result.error;
-            setManaged_(data, job.row, STATUS.RETRY, '', job.attempts, result.error);
-            stats.retry++;
-            break;
-          case 'throttle':
-            throttled++;
-            stats.throttled++;
-            if (job.tries >= cfg.maxAttempts) {
-              setManaged_(data, job.row, STATUS.RETRY, '', job.attempts, 'gave up after ' + job.tries + ' attempts: ' + result.error);
-              stats.retry++;
-            } else {
-              // RETRY on the sheet so the row is picked up again if this execution ends first.
-              setManaged_(data, job.row, STATUS.RETRY, '', job.attempts, result.error);
-              retryQueue.push(job);
-            }
-            if (result.retryAfterMs) waitMs = Math.max(waitMs, result.retryAfterMs);
-            break;
-        }
-      });
-      writeRows_(data, rows);
-
-      if (fatal) {
-        props.deleteProperty(RUN_KEY);
-        outcome = 'stopped: ' + fatal;
-        break;
-      }
-      if (consecutiveFailures >= cfg.maxConsecutiveFailures) {
-        props.deleteProperty(RUN_KEY);
-        outcome = 'stopped after ' + consecutiveFailures + ' consecutive failures';
-        break;
-      }
-
-      if (throttled) {
-        // Back off and shrink the batch, so fewer requests are in flight at once.
-        batchSize = Math.max(cfg.minBatchSize, Math.floor(batchSize / 2));
-        cleanBatches = 0;
-        throttleStreak++;
-        Utilities.sleep(Math.min(cfg.maxBackoffMs, Math.max(waitMs, backoffMs_(throttleStreak, cfg))));
-      } else {
-        throttleStreak = 0;
-        if (++cleanBatches >= 3 && batchSize < cfg.batchSize) {
-          batchSize = Math.min(cfg.batchSize, batchSize + Math.max(1, Math.ceil(cfg.batchSize / 10)));
-          cleanBatches = 0;
-        }
-        if (cfg.maxMps > 0) {
-          var minMs = (batch.length / cfg.maxMps) * 1000;
-          var elapsed = Date.now() - batchStarted;
-          if (elapsed < minMs) Utilities.sleep(minMs - elapsed);
-        }
-      }
-    }
+    outcome = cfg.sendMode === 'bulk' ? runBulk_(cfg, data, plan, started, stats) : runSingle_(cfg, data, plan, started, stats);
   } catch (err) {
     outcome = 'error: ' + (err && err.message ? err.message : err);
     throw err;
   } finally {
     var summary = new Date().toISOString() + ' | ' + outcome + ' | sent ' + stats.sent + ', failed ' + stats.failed +
-      ', retry ' + stats.retry + ', uncertain ' + stats.uncertain + ', 429s ' + stats.throttled +
+      ', retry ' + stats.retry + ', uncertain ' + stats.uncertain + ', submitted ' + stats.submitted + ', 429s ' + stats.throttled +
       ' in ' + Math.round((Date.now() - started) / 1000) + 's';
     console.log(summary);
     props.setProperty(LAST_RESULT_KEY, summary);

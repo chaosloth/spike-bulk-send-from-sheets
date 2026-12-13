@@ -30,7 +30,7 @@ function makeSheet(grid) {
   };
 }
 
-function load({ grid, props = {}, fetchAll }) {
+function load({ grid, props = {}, fetchAll, fetch }) {
   const sheet = makeSheet(grid);
   const store = { ...props };
   const triggers = [];
@@ -63,6 +63,15 @@ function load({ grid, props = {}, fetchAll }) {
       }),
     },
     UrlFetchApp: {
+      fetch(url, opts = {}) {
+        requests.push({ url, ...opts });
+        const r = fetch(url, opts);
+        return {
+          getResponseCode: () => r.status,
+          getContentText: () => (r.body === undefined ? '' : JSON.stringify(r.body)),
+          getHeaders: () => r.headers ?? {},
+        };
+      },
       fetchAll(reqs) {
         requests.push(...reqs);
         return fetchAll(reqs).map((r) => ({
@@ -87,30 +96,32 @@ const TWILIO = {
   MESSAGE_TEMPLATE: 'Hi {{name}}, order {{order_id}} is ready.',
   BATCH_SIZE: '2',
   MIN_BATCH_SIZE: '1',
+  SEND_MODE: 'single',
 };
 
-const templateGrid = () =>
-  parseCsv(fs.readFileSync(new URL('../recipients-template.csv', import.meta.url), 'utf8'));
+const readGrid = (name) => parseCsv(fs.readFileSync(new URL(`../${name}`, import.meta.url), 'utf8'));
+const uniqueGrid = () => readGrid('recipients-unique-template.csv');
+const bulkGrid = () => readGrid('recipients-bulk-template.csv');
 
 const decode = (payload) => Object.fromEntries(new URLSearchParams(payload));
 
 test('sends every row of the CSV template and writes statuses', () => {
   let n = 0;
   const env = load({
-    grid: templateGrid(),
+    grid: uniqueGrid(),
     props: TWILIO,
     fetchAll: (reqs) => reqs.map(() => ({ status: 201, body: { sid: `SM${++n}` } })),
   });
   env.ctx.startSending();
   const rows = env.sheet.grid.slice(1);
-  assert.deepEqual(rows.map((r) => r[4]), ['SENT', 'SENT', 'SENT', 'SENT']);
-  assert.deepEqual(rows.map((r) => r[5]), ['SM1', 'SM2', 'SM3', 'SM4']);
-  assert.deepEqual(rows.map((r) => r[6]), [1, 1, 1, 1]);
+  assert.deepEqual(rows.map((r) => r[3]), ['SENT', 'SENT', 'SENT', 'SENT']);
+  assert.deepEqual(rows.map((r) => r[4]), ['SM1', 'SM2', 'SM3', 'SM4']);
+  assert.deepEqual(rows.map((r) => r[5]), [1, 1, 1, 1]);
   const bodies = env.requests.map((r) => decode(r.payload));
   assert.equal(bodies[0].To, '+61491570006');
   assert.equal(bodies[1].To, '+61491570156');
-  assert.match(bodies[0].Body, /^Hi Sam, your order 100001/); // message column wins
-  assert.equal(bodies[2].Body, 'Hi Jordan, order 100003 is ready.'); // template fallback
+  assert.match(bodies[0].Body, /^Hi Sam, your order 100001/); // each row's own message
+  assert.match(bodies[2].Body, /^Jordan, we couldn't take payment/);
   assert.equal(bodies[0].MessagingServiceSid, 'MG123');
   assert.equal(env.requests[0].headers.Authorization, 'Basic ' + Buffer.from('AC123:secret').toString('base64'));
   assert.equal(env.store.BULK_SMS_RUN, undefined, 'run cleared when finished');
@@ -124,7 +135,7 @@ test('sends every row of the CSV template and writes statuses', () => {
 test('retries 429s with backoff and smaller batches', () => {
   let call = 0;
   const env = load({
-    grid: templateGrid(),
+    grid: uniqueGrid(),
     props: TWILIO,
     fetchAll: (reqs) => {
       call++;
@@ -136,15 +147,15 @@ test('retries 429s with backoff and smaller batches', () => {
     },
   });
   env.ctx.startSending();
-  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[4]), ['SENT', 'SENT', 'SENT', 'SENT']);
-  assert.equal(env.sheet.grid[2][6], 2, 'throttled row took two attempts');
+  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[3]), ['SENT', 'SENT', 'SENT', 'SENT']);
+  assert.equal(env.sheet.grid[2][5], 2, 'throttled row took two attempts');
   assert.ok(env.sleeps[0] >= 2000, 'honours Retry-After');
   assert.equal(env.requests.length, 5);
 });
 
 test('permanent errors FAIL, 5xx are UNCERTAIN, and neither is resent', () => {
   const env = load({
-    grid: templateGrid(),
+    grid: uniqueGrid(),
     props: TWILIO,
     fetchAll: (reqs) =>
       reqs.map((r) => {
@@ -155,7 +166,7 @@ test('permanent errors FAIL, 5xx are UNCERTAIN, and neither is resent', () => {
       }),
   });
   env.ctx.startSending();
-  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[4]), ['FAILED', 'UNCERTAIN', 'SENT', 'SENT']);
+  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[3]), ['FAILED', 'UNCERTAIN', 'SENT', 'SENT']);
   env.ctx.startSending();
   assert.equal(env.requests.length, 4);
   env.ctx.startSendingRetryFailed();
@@ -164,7 +175,7 @@ test('permanent errors FAIL, 5xx are UNCERTAIN, and neither is resent', () => {
 
 test('auth failure stops the run', () => {
   const env = load({
-    grid: templateGrid(),
+    grid: uniqueGrid(),
     props: TWILIO,
     fetchAll: (reqs) => reqs.map(() => ({ status: 401, body: { code: 20003, message: 'Authenticate' } })),
   });
@@ -175,17 +186,17 @@ test('auth failure stops the run', () => {
 });
 
 test('rows left SENDING by a dead execution become UNCERTAIN, not resent', () => {
-  const grid = templateGrid();
-  grid[1][4] = 'SENDING';
+  const grid = uniqueGrid();
+  grid[1][3] = 'SENDING';
   const env = load({ grid, props: TWILIO, fetchAll: (reqs) => reqs.map(() => ({ status: 201, body: { sid: 'SM' } })) });
   env.ctx.startSending();
-  assert.equal(env.sheet.grid[1][4], 'UNCERTAIN');
+  assert.equal(env.sheet.grid[1][3], 'UNCERTAIN');
   assert.equal(env.requests.length, 3);
 });
 
 test('pauses near the time limit and schedules a continuation trigger', () => {
   const env = load({
-    grid: templateGrid(),
+    grid: uniqueGrid(),
     props: { ...TWILIO, MAX_RUNTIME_SECONDS: '-1' },
     fetchAll: (reqs) => reqs.map(() => ({ status: 201, body: { sid: 'SM' } })),
   });
@@ -203,14 +214,14 @@ test('pauses near the time limit and schedules a continuation trigger', () => {
 
 test('fetchAll exception marks the batch UNCERTAIN; quota error schedules resume', () => {
   const env = load({
-    grid: templateGrid(),
+    grid: uniqueGrid(),
     props: TWILIO,
     fetchAll: () => {
       throw new Error('Service invoked too many times for one day: urlfetch.');
     },
   });
   env.ctx.startSending();
-  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[4]), ['UNCERTAIN', 'UNCERTAIN', '', '']);
+  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[3]), ['UNCERTAIN', 'UNCERTAIN', '', '']);
   assert.equal(env.triggers.length, 1);
   assert.equal(env.triggers[0].ms, 24 * 3600 * 1000);
 });
@@ -230,4 +241,149 @@ test('adds managed headers, rejects numeric phones that lost their leading 0', (
   assert.equal(env.sheet.grid[2][3], 'SENT');
   assert.equal(env.sheet.grid[3][3], 'FAILED');
   assert.equal(env.requests.length, 1);
+});
+
+// ---------------------------------------------------------------------------
+// Bulk mode (Twilio Bulk Messaging API)
+// ---------------------------------------------------------------------------
+
+const BULK = {
+  ...TWILIO,
+  SEND_MODE: 'bulk',
+  TWILIO_FROM: '+61400000000',
+  BULK_POLL_SECONDS: '0',
+  MESSAGE_TEMPLATE: 'Hi {{name}}, order {{ Order_ID }} is ready at {{store}}.',
+};
+
+// Fake comms API: POST creates an operation that completes after `pollsToComplete` polls.
+function fakeComms({ pollsToComplete = 1, onPost } = {}) {
+  const ops = new Map();
+  let n = 0;
+  return (url, opts) => {
+    const u = new URL(url);
+    if (opts.method === 'post') {
+      const body = JSON.parse(opts.payload);
+      const custom = onPost?.(body);
+      if (custom) return custom;
+      const id = `comms_operation_${++n}`;
+      ops.set(id, {
+        polls: 0,
+        messages: body.to.map((t, i) => ({ id: `comms_message_${n}_${i}`, status: t.address.endsWith('157') ? 'UNDELIVERED' : 'QUEUED', to: [{ address: t.address }] })),
+      });
+      return { status: 202, headers: { operationId: id } };
+    }
+    const m = u.pathname.match(/\/Operations\/(.+)$/);
+    if (m) {
+      const op = ops.get(m[1]);
+      if (!op) return { status: 404, body: { errors: [{ code: 20404 }] } };
+      return { status: 200, body: { id: m[1], status: ++op.polls >= pollsToComplete ? 'COMPLETED' : 'PROCESSING' } };
+    }
+    const op = ops.get(u.searchParams.get('operationId'));
+    return { status: 200, body: { messages: op.messages, pagination: { next: null } } };
+  };
+}
+
+test('bulk: one request for the whole sheet, results recorded per row', () => {
+  const env = load({ grid: bulkGrid(), props: BULK, fetch: fakeComms() });
+  env.ctx.startSending();
+  const posts = env.requests.filter((r) => r.method === 'post');
+  assert.equal(posts.length, 1);
+  const body = JSON.parse(posts[0].payload);
+  assert.equal(posts[0].url, 'https://comms.twilio.com/v1/Messages');
+  assert.equal(posts[0].contentType, 'application/json');
+  assert.deepEqual(body.from, { address: '+61400000000', channel: 'SMS' });
+  assert.deepEqual(body.content, { text: 'Hi {{name}}, order {{order_id}} is ready at {{store}}.' });
+  assert.deepEqual(body.to.map((t) => t.address), ['+61491570006', '+61491570156', '+61491570157', '+61491570158']);
+  assert.deepEqual(body.to[2].variables, { name: 'Jordan', order_id: '100003', store: 'Parramatta' });
+  assert.match(body.tags.batch, /^b[a-z0-9]+$/);
+  const rows = env.sheet.grid.slice(1);
+  assert.deepEqual(rows.map((r) => r[4]), ['SENT', 'SENT', 'FAILED', 'SENT']);
+  assert.deepEqual(rows.map((r) => r[5]), ['comms_message_1_0', 'comms_message_1_1', 'comms_message_1_2', 'comms_message_1_3']);
+  assert.match(rows[2][7], /UNDELIVERED/);
+  assert.equal(env.store.BULK_SMS_RUN, undefined);
+  assert.equal(env.triggers.length, 0);
+});
+
+test('bulk: rows stay SUBMITTED while processing and are resolved by the next execution', () => {
+  const env = load({ grid: bulkGrid(), props: { ...BULK, MAX_RUNTIME_SECONDS: '0', BULK_POLL_SECONDS: '1' }, fetch: fakeComms({ pollsToComplete: 2 }) });
+  env.ctx.startSending();
+  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[4]), ['SUBMITTED', 'SUBMITTED', 'SUBMITTED', 'SUBMITTED']);
+  assert.equal(env.sheet.grid[1][5], 'comms_operation_1');
+  assert.equal(env.triggers.length, 1);
+
+  env.ctx.continueSending();
+  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[4]), ['SENT', 'SENT', 'FAILED', 'SENT']);
+  assert.equal(env.requests.filter((r) => r.method === 'post').length, 1, 'never resent');
+  assert.equal(env.triggers.length, 0);
+});
+
+test('bulk: invalid recipients are FAILED and the rest resent; chunks respect BULK_CHUNK_SIZE', () => {
+  let first = true;
+  const env = load({
+    grid: bulkGrid(),
+    props: { ...BULK, BULK_CHUNK_SIZE: '3' },
+    fetch: fakeComms({
+      onPost: (body) => {
+        if (!first) return null;
+        first = false;
+        return { status: 400, body: { errors: [{ code: 21211, message: 'Invalid To', context: '$.to[1].address' }] } };
+      },
+    }),
+  });
+  env.ctx.startSending();
+  const posts = env.requests.filter((r) => r.method === 'post').map((r) => JSON.parse(r.payload).to.length);
+  assert.deepEqual(posts, [3, 2, 1]);
+  const rows = env.sheet.grid.slice(1);
+  assert.deepEqual(rows.map((r) => r[4]), ['SENT', 'FAILED', 'FAILED', 'SENT']);
+  assert.match(rows[1][7], /21211/);
+  assert.equal(rows[0][6], 2, 'resent row counts both attempts');
+});
+
+test('bulk: 429 is retried, 500 makes the chunk UNCERTAIN with a lookup hint, 401 stops', () => {
+  let posts = 0;
+  let env = load({
+    grid: bulkGrid(),
+    props: BULK,
+    fetch: fakeComms({ onPost: () => (++posts === 1 ? { status: 429, headers: { 'Retry-After': '1' } } : null) }),
+  });
+  env.ctx.startSending();
+  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[4]), ['SENT', 'SENT', 'FAILED', 'SENT']);
+  assert.ok(env.sleeps.includes(1000));
+
+  env = load({ grid: bulkGrid(), props: BULK, fetch: fakeComms({ onPost: () => ({ status: 500, body: { errors: [{ code: 20500 }] } }) }) });
+  env.ctx.startSending();
+  const rows = env.sheet.grid.slice(1);
+  assert.deepEqual(rows.map((r) => r[4]), ['UNCERTAIN', 'UNCERTAIN', 'UNCERTAIN', 'UNCERTAIN']);
+  assert.match(rows[0][7], /tags=batch:b/);
+  assert.match(rows[0][5], /^batch:b/);
+  env.ctx.startSending();
+  assert.equal(env.requests.filter((r) => r.method === 'post').length, 1, 'UNCERTAIN not resent');
+
+  env = load({ grid: bulkGrid(), props: BULK, fetch: fakeComms({ onPost: () => ({ status: 401, body: { errors: [{ code: 20003 }] } }) }) });
+  env.ctx.startSending();
+  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[4]), ['RETRY', 'RETRY', 'RETRY', 'RETRY']);
+  assert.equal(env.store.BULK_SMS_RUN, undefined);
+  assert.match(env.store.BULK_SMS_LAST_RESULT, /stopped: HTTP 401/);
+});
+
+test('bulk: duplicate phone numbers go in separate requests', () => {
+  const grid = bulkGrid();
+  grid.push(['0491 570 006', 'Sam again', '100005', 'Newtown', '', '', '', '', '']);
+  const env = load({ grid, props: BULK, fetch: fakeComms() });
+  env.ctx.startSending();
+  const posts = env.requests.filter((r) => r.method === 'post').map((r) => JSON.parse(r.payload).to.length);
+  assert.deepEqual(posts, [4, 1]);
+  assert.deepEqual(env.sheet.grid.slice(1).map((r) => r[4]), ['SENT', 'SENT', 'FAILED', 'SENT', 'SENT']);
+  assert.equal(env.sheet.grid[5][5], 'comms_message_2_0');
+});
+
+test('bulk: rejects a sheet with per-row message text (that is the unique-per-row version)', () => {
+  const env = load({ grid: uniqueGrid(), props: BULK, fetch: fakeComms() });
+  assert.throws(() => env.ctx.startSending(), /SEND_MODE=single/);
+  assert.equal(env.requests.length, 0);
+});
+
+test('bulk: needs MESSAGE_TEMPLATE', () => {
+  const env = load({ grid: bulkGrid(), props: { ...BULK, MESSAGE_TEMPLATE: '' }, fetch: fakeComms() });
+  assert.throws(() => env.ctx.startSending(), /needs Script Property MESSAGE_TEMPLATE/);
 });

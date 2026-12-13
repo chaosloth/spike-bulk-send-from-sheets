@@ -1,0 +1,5 @@
+phone,name,message,status,message_sid,attempts,last_error,updated_at
+0491 570 006,Sam,"Hi Sam, your order 100001 is ready for pickup. Reply STOP to opt out.",,,,,
++61 491 570 156,Alex,"Alex, your delivery is arriving between 2pm and 4pm today. Reply STOP to opt out.",,,,,
+0491 570 157,Jordan,"Jordan, we couldn't take payment for order 100003. Please update your card in the app. Reply STOP to opt out.",,,,,
+0491 570 158,Taylor,"Thanks Taylor! Your refund of $24.50 is on its way. Reply STOP to opt out.",,,,,
